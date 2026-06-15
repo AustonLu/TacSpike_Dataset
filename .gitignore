@@ -1,0 +1,13 @@
+.venv/
+.conda/
+logs/
+data_test/
+data_test_patch/
+data_raw/
+data_intermediate/
+data_processed/
+data_full/
+data_full_probe/
+__pycache__/
+*.py[cod]
+*.html

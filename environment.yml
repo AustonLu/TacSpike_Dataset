@@ -1,0 +1,12 @@
+name: spiketac
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - numpy
+  - h5py
+  - pillow
+  - pyyaml
+  - tqdm
+  - opencv
+  - pip

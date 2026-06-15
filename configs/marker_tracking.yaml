@@ -1,0 +1,12 @@
+tracker: opencv_lk_dark_marker
+reference_frame_id: 0
+dark_percentile: 12.0
+dark_contrast_fraction: 0.35
+min_marker_area: 8
+max_marker_area: 220
+lk_win_size: 21
+lk_max_level: 3
+lk_max_iter: 30
+max_disp_px: 30
+max_frame_jump_px: 10
+min_valid_markers_ratio: 0.7

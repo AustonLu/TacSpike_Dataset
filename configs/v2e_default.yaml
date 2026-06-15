@@ -1,0 +1,11 @@
+backend: synthetic_frame_diff
+resolution: [128, 128]
+slomo_factor: 4
+pos_thres: 0.12
+neg_thres: 0.12
+sigma_thres: 0.03
+cutoff_hz: 30
+leak_rate_hz: 0.1
+shot_noise_rate_hz: 0.1
+max_events_per_pixel: 1
+
