@@ -15,11 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from spiketac_dataset.events import (
     events_from_frame_dir,
+    interpolated_frame_diff_events,
     read_events_h5,
     select_events,
     voxelize_events,
 )
-from spiketac_dataset.io import ensure_dir, read_json, write_json
+from spiketac_dataset.io import ensure_dir, read_json, resize_image, write_json
 from spiketac_dataset.split import split_sequence_ids
 
 
@@ -71,24 +72,48 @@ def ensure_events(
     event_dir: Path | None,
     args: argparse.Namespace,
     sequence_id: str,
+    timestamps_override: np.ndarray | None = None,
+    video_path: Path | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any], str]:
     if event_dir is not None and (event_dir / "events.h5").exists() and not args.regenerate_events:
         events, attrs = read_events_h5(event_dir / "events.h5")
         source = str(attrs.get("event_source", "existing_events_h5"))
         return events, attrs, source
 
-    if frame_dir is None:
-        raise FileNotFoundError(f"{sequence_id}: no events.h5 and no frame directory")
-    timestamps = np.asarray(np.load(frame_dir / "timestamps.npy"), dtype=np.float64).reshape(-1)
-    events, (height, width) = events_from_frame_dir(
-        frame_dir,
-        timestamps,
-        pos_thres=args.pos_thres,
-        neg_thres=args.neg_thres,
-        max_events_per_pixel=args.max_events_per_pixel,
-        interpolated=True,
-        timestamp_resolution_s=args.timestamp_resolution_ms / 1000.0,
-    )
+    if frame_dir is not None:
+        timestamps = np.asarray(np.load(frame_dir / "timestamps.npy"), dtype=np.float64).reshape(-1)
+        events, (height, width) = events_from_frame_dir(
+            frame_dir,
+            timestamps,
+            pos_thres=args.pos_thres,
+            neg_thres=args.neg_thres,
+            max_events_per_pixel=args.max_events_per_pixel,
+            interpolated=True,
+            timestamp_resolution_s=args.timestamp_resolution_ms / 1000.0,
+        )
+    elif video_path is not None:
+        if timestamps_override is None:
+            raise ValueError(f"{sequence_id}: timestamps_override is required with video_path")
+        frames = read_video_frames(video_path, tuple(args.resolution))
+        timestamps = np.asarray(timestamps_override, dtype=np.float64).reshape(-1)
+        length = min(len(frames), len(timestamps))
+        frames = frames[:length]
+        timestamps = timestamps[:length]
+        if length < 2:
+            events = {"t": np.empty((0,), dtype=np.float64), "x": np.empty((0,), dtype=np.int64), "y": np.empty((0,), dtype=np.int64), "p": np.empty((0,), dtype=np.int64)}
+            height, width = int(args.resolution[0]), int(args.resolution[1])
+        else:
+            events = interpolated_frame_diff_events(
+                frames,
+                timestamps,
+                pos_thres=args.pos_thres,
+                neg_thres=args.neg_thres,
+                timestamp_resolution_s=args.timestamp_resolution_ms / 1000.0,
+                max_events_per_pixel=args.max_events_per_pixel,
+            )
+            height, width = int(frames.shape[1]), int(frames.shape[2])
+    else:
+        raise FileNotFoundError(f"{sequence_id}: no events.h5, frame directory, or raw video")
     attrs = {
         "height": int(height),
         "width": int(width),
@@ -100,6 +125,26 @@ def ensure_events(
         "max_events_per_pixel": int(args.max_events_per_pixel),
     }
     return events, attrs, str(attrs["event_source"])
+
+
+def read_video_frames(video_path: Path, resize_hw: tuple[int, int]) -> np.ndarray:
+    import cv2
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"cannot open video: {video_path}")
+    frames: list[np.ndarray] = []
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        frame = resize_image(frame, resize_hw)
+        frames.append(frame)
+    cap.release()
+    if not frames:
+        raise RuntimeError(f"no frames decoded from {video_path}")
+    return np.stack(frames, axis=0)
 
 
 def write_events_group(h5: h5py.File, events: dict[str, np.ndarray]) -> None:
@@ -216,7 +261,10 @@ def build_slip(args: argparse.Namespace) -> None:
         if len(timestamps) < 2:
             continue
 
-        events, attrs, event_source = ensure_events(frame_dir, event_dir, args, seq_id)
+        raw_video = args.raw_video_root / seq_id / "gelsight.mp4" if args.raw_video_root is not None else None
+        if raw_video is not None and not raw_video.exists():
+            raw_video = None
+        events, attrs, event_source = ensure_events(frame_dir, event_dir, args, seq_id, timestamps_override=timestamps, video_path=raw_video)
         height = int(attrs.get("height", args.resolution[0]))
         width = int(attrs.get("width", args.resolution[1]))
         t_grid = make_grid(timestamps, args.window_ms, args.stride_ms)
@@ -313,7 +361,7 @@ def build_slip(args: argparse.Namespace) -> None:
             "stride_ms": float(args.stride_ms),
             "timestamp_resolution_ms": float(args.timestamp_resolution_ms),
             "bins": int(args.bins),
-            "event_source": "existing_events_h5_or_linear_interpolated_frame_diff_1khz",
+            "event_source": "linear_interpolated_frame_diff_1khz" if args.regenerate_events else "existing_events_h5",
             "split_sequence_map": split_map,
         },
     )
@@ -365,7 +413,10 @@ def build_marker(args: argparse.Namespace) -> None:
         if len(timestamps) < 2:
             continue
 
-        events, attrs, event_source = ensure_events(frame_dir, event_dir, args, seq_id)
+        raw_video = args.raw_video_root / seq_id / "gelsight.mp4" if args.raw_video_root is not None else None
+        if raw_video is not None and not raw_video.exists():
+            raw_video = None
+        events, attrs, event_source = ensure_events(frame_dir, event_dir, args, seq_id, timestamps_override=timestamps, video_path=raw_video)
         height = int(attrs.get("height", args.resolution[0]))
         width = int(attrs.get("width", args.resolution[1]))
         k_ms = float(args.k_ms if args.k_ms is not None else args.window_ms)
@@ -498,7 +549,7 @@ def build_marker(args: argparse.Namespace) -> None:
             "k_ms": float(args.k_ms if args.k_ms is not None else args.window_ms),
             "timestamp_resolution_ms": float(args.timestamp_resolution_ms),
             "bins": int(args.bins),
-            "event_source": "existing_events_h5_or_linear_interpolated_frame_diff_1khz",
+            "event_source": "linear_interpolated_frame_diff_1khz" if args.regenerate_events else "existing_events_h5",
             "split_sequence_map": split_map,
         },
     )
@@ -511,6 +562,7 @@ def main() -> None:
     parser.add_argument("--frames", type=Path, default=None)
     parser.add_argument("--events", type=Path, default=None)
     parser.add_argument("--tracking", type=Path, default=None)
+    parser.add_argument("--raw-video-root", type=Path, default=None)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--window_ms", type=float, default=20.0)
     parser.add_argument("--stride_ms", type=float, default=1.0)

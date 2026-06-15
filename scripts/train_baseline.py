@@ -37,15 +37,35 @@ def list_sequence_paths(root: Path, split: str) -> list[Path]:
 
 
 def build_sequence_index(paths: list[Path], max_samples: int | None) -> list[tuple[Path, int]]:
-    index: list[tuple[Path, int]] = []
+    sizes: list[int] = []
     for path in paths:
         with h5py.File(path, "r") as h5:
-            n = int(h5["windows/t_label"].shape[0])
-        remaining = None if max_samples is None else max_samples - len(index)
-        if remaining is not None and remaining <= 0:
-            break
-        take = n if remaining is None else min(n, remaining)
-        index.extend((path, i) for i in range(take))
+            sizes.append(int(h5["windows/t_label"].shape[0]))
+
+    index: list[tuple[Path, int]] = []
+    if max_samples is None:
+        for path, n in zip(paths, sizes):
+            index.extend((path, i) for i in range(n))
+        return index
+
+    total = int(sum(sizes))
+    if total <= 0 or max_samples <= 0:
+        return index
+    target = min(int(max_samples), total)
+    proportions = np.asarray(sizes, dtype=np.float64) / float(total) * target
+    takes = np.floor(proportions).astype(np.int64)
+    remaining = target - int(takes.sum())
+    if remaining > 0:
+        order = np.argsort(-(proportions - takes))
+        for idx in order[:remaining]:
+            if takes[idx] < sizes[idx]:
+                takes[idx] += 1
+    for path, n, take in zip(paths, sizes, takes):
+        take = int(min(take, n))
+        if take <= 0:
+            continue
+        sample_indices = np.linspace(0, n - 1, take, dtype=np.int64)
+        index.extend((path, int(i)) for i in sample_indices)
     return index
 
 
@@ -170,19 +190,10 @@ class SequenceSlipDataset:
 
 class SequenceMarkerDataset:
     def __init__(self, paths: list[Path], max_samples: int | None = None, marker_count: int | None = None):
-        self.index: list[tuple[Path, int]] = []
         counts = sequence_marker_counts(paths)
         self.marker_count = marker_count if marker_count is not None else (max(counts) if counts else 0)
-        for path, count in zip(paths, counts):
-            if count > self.marker_count:
-                continue
-            with h5py.File(path, "r") as h5:
-                n = int(h5["label/marker_disp_inc"].shape[0])
-            remaining = None if max_samples is None else max_samples - len(self.index)
-            if remaining is not None and remaining <= 0:
-                break
-            take = n if remaining is None else min(n, remaining)
-            self.index.extend((path, i) for i in range(take))
+        usable_paths = [path for path, count in zip(paths, counts) if count <= self.marker_count]
+        self.index = build_sequence_index(usable_paths, max_samples)
 
     def __len__(self) -> int:
         return len(self.index)

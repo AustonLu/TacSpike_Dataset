@@ -89,17 +89,18 @@ Marker displacement:
 python scripts/build_1khz_sequence_dataset.py \
   --task marker_displacement \
   --tracking data_intermediate/touchgo_marker_tracking \
-  --frames data_intermediate_1khz/touchgo_frames \
-  --events data_intermediate_1khz/touchgo_events_v2e \
+  --raw-video-root data_raw/touch_and_go \
   --output data_processed_1khz/marker_displacement_w20ms \
   --window_ms 20 \
   --stride_ms 1 \
   --k_ms 20 \
-  --bins 20
+  --bins 20 \
+  --regenerate-events
 ```
 
-If v2e events are not present, add `--regenerate-events` to generate 1 ms
-interpolated events from frames.
+For Touch-and-Go, `--raw-video-root` avoids writing hundreds of thousands of
+intermediate PNG frames. If v2e events are already present, pass `--events`
+instead and omit `--regenerate-events`.
 
 ## Verification And Baselines
 
