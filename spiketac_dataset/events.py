@@ -95,6 +95,121 @@ def frame_diff_events(
     }
 
 
+def _empty_events() -> dict[str, np.ndarray]:
+    empty_i64 = np.empty((0,), dtype=np.int64)
+    empty_f64 = np.empty((0,), dtype=np.float64)
+    return {"t": empty_f64, "x": empty_i64, "y": empty_i64, "p": empty_i64}
+
+
+def quantize_event_times(events: dict[str, np.ndarray], resolution_s: float) -> dict[str, np.ndarray]:
+    if resolution_s <= 0:
+        raise ValueError("resolution_s must be positive")
+    if len(events["t"]) == 0:
+        return {key: np.asarray(value).copy() for key, value in events.items()}
+    quantized = {key: np.asarray(value).copy() for key, value in events.items()}
+    quantized["t"] = np.round(quantized["t"].astype(np.float64) / resolution_s) * resolution_s
+    order = np.lexsort(
+        (
+            quantized["x"].astype(np.int64),
+            quantized["y"].astype(np.int64),
+            quantized["p"].astype(np.int64),
+            quantized["t"].astype(np.float64),
+        )
+    )
+    return {
+        "t": quantized["t"][order].astype(np.float64),
+        "x": quantized["x"][order].astype(np.int64),
+        "y": quantized["y"][order].astype(np.int64),
+        "p": quantized["p"][order].astype(np.int8),
+    }
+
+
+def interpolated_frame_diff_events(
+    frames: np.ndarray,
+    timestamps: np.ndarray,
+    pos_thres: float = 0.2,
+    neg_thres: float = 0.2,
+    timestamp_resolution_s: float = 0.001,
+    max_events_per_pixel: int = 16,
+) -> dict[str, np.ndarray]:
+    """Generate frame-difference events with linear threshold-crossing times.
+
+    Full v2e uses SuperSloMo to interpolate frames before event simulation. This
+    deterministic path keeps the same 1 ms timestamp grid and threshold-crossing
+    semantics for environments where the full v2e stack is not available.
+    """
+
+    frames = np.asarray(frames)
+    timestamps = np.asarray(timestamps, dtype=np.float64).reshape(-1)
+    if len(frames) != len(timestamps):
+        raise ValueError(f"frames/timestamps length mismatch: {len(frames)} vs {len(timestamps)}")
+    if len(frames) < 2:
+        return _empty_events()
+
+    pos_thres = float(pos_thres)
+    neg_thres = float(neg_thres)
+    timestamp_resolution_s = float(timestamp_resolution_s)
+    if timestamp_resolution_s <= 0:
+        raise ValueError("timestamp_resolution_s must be positive")
+    max_events_per_pixel = max(1, int(max_events_per_pixel))
+
+    prev = frame_to_log_gray(frames[0])
+    t_chunks: list[np.ndarray] = []
+    x_chunks: list[np.ndarray] = []
+    y_chunks: list[np.ndarray] = []
+    p_chunks: list[np.ndarray] = []
+
+    for i in range(1, len(frames)):
+        cur = frame_to_log_gray(frames[i])
+        dt = float(timestamps[i] - timestamps[i - 1])
+        if dt <= 0:
+            prev = cur
+            continue
+        diff = cur - prev
+
+        for polarity, threshold, signed_diff in ((1, pos_thres, diff), (0, neg_thres, -diff)):
+            if threshold <= 0:
+                mask = signed_diff > 0
+                count = mask.astype(np.int16)
+            else:
+                count = np.floor(signed_diff / threshold).astype(np.int16)
+                count = np.clip(count, 0, max_events_per_pixel)
+                mask = count > 0
+            ys, xs = np.nonzero(mask)
+            if len(xs) == 0:
+                continue
+            repeats = count[ys, xs].astype(np.int64)
+            total = int(repeats.sum())
+            if total == 0:
+                continue
+
+            xs_rep = np.repeat(xs.astype(np.int64), repeats)
+            ys_rep = np.repeat(ys.astype(np.int64), repeats)
+            crossing_numbers = np.concatenate([np.arange(1, int(r) + 1, dtype=np.float64) for r in repeats])
+            magnitudes = np.repeat(np.maximum(signed_diff[ys, xs], 1e-12).astype(np.float64), repeats)
+            fractions = np.clip((crossing_numbers * threshold) / magnitudes, 0.0, 1.0) if threshold > 0 else np.ones(total)
+            event_t = float(timestamps[i - 1]) + fractions * dt
+            event_t = np.round(event_t / timestamp_resolution_s) * timestamp_resolution_s
+            event_t = np.clip(event_t, float(timestamps[i - 1]), float(timestamps[i]))
+
+            t_chunks.append(event_t.astype(np.float64))
+            x_chunks.append(xs_rep)
+            y_chunks.append(ys_rep)
+            p_chunks.append(np.full(total, polarity, dtype=np.int8))
+
+        prev = cur
+
+    if not t_chunks:
+        return _empty_events()
+
+    t = np.concatenate(t_chunks)
+    x = np.concatenate(x_chunks).astype(np.int64)
+    y = np.concatenate(y_chunks).astype(np.int64)
+    p = np.concatenate(p_chunks).astype(np.int8)
+    order = np.lexsort((x, y, p, t))
+    return {"t": t[order], "x": x[order], "y": y[order], "p": p[order]}
+
+
 def write_events_h5(
     path: str | Path,
     events: dict[str, np.ndarray],
@@ -179,14 +294,26 @@ def events_from_frame_dir(
     pos_thres: float,
     neg_thres: float,
     max_events_per_pixel: int = 1,
+    interpolated: bool = False,
+    timestamp_resolution_s: float = 0.001,
 ) -> tuple[dict[str, np.ndarray], tuple[int, int]]:
     image_paths = list_image_files(frame_dir)[: len(timestamps)]
     frames = load_frame_stack(image_paths, grayscale=False)
-    events = frame_diff_events(
-        frames,
-        timestamps,
-        pos_thres=pos_thres,
-        neg_thres=neg_thres,
-        max_events_per_pixel=max_events_per_pixel,
-    )
+    if interpolated:
+        events = interpolated_frame_diff_events(
+            frames,
+            timestamps,
+            pos_thres=pos_thres,
+            neg_thres=neg_thres,
+            timestamp_resolution_s=timestamp_resolution_s,
+            max_events_per_pixel=max_events_per_pixel,
+        )
+    else:
+        events = frame_diff_events(
+            frames,
+            timestamps,
+            pos_thres=pos_thres,
+            neg_thres=neg_thres,
+            max_events_per_pixel=max_events_per_pixel,
+        )
     return events, (int(frames.shape[1]), int(frames.shape[2]))

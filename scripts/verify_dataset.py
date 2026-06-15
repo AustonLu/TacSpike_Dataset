@@ -18,6 +18,10 @@ def sample_paths(root: Path) -> dict[str, list[Path]]:
     return {split: sorted((root / split).glob("*.h5")) for split in ("train", "val", "test")}
 
 
+def sequence_paths(root: Path) -> dict[str, list[Path]]:
+    return {split: sorted((root / "sequences" / split).glob("*.h5")) for split in ("train", "val", "test")}
+
+
 def sample_refs(root: Path, max_samples: int | None = None) -> dict:
     refs_by_split = {}
     remaining = max_samples
@@ -53,6 +57,8 @@ def check_sequence_leakage(paths_by_split: dict[str, list[Path]]) -> dict:
 
 
 def verify_slip(root: Path, max_samples: int | None) -> dict:
+    if (root / "sequences").exists():
+        return verify_slip_sequences(root, max_samples)
     shard_root = root / "shards"
     if shard_root.exists():
         return verify_slip_sharded(root, max_samples)
@@ -164,7 +170,96 @@ def verify_slip_sharded(root: Path, max_samples: int | None) -> dict:
     }
 
 
+def verify_slip_sequences(root: Path, max_samples: int | None) -> dict:
+    paths_by_split = sequence_paths(root)
+    split_counts: dict[str, int] = {}
+    seq_to_splits: dict[str, set[str]] = defaultdict(set)
+    voxel_shapes = Counter()
+    window_ms_values = Counter()
+    stride_ms_values = Counter()
+    checked = 0
+    checked_slip = 0
+    checked_no_slip = 0
+    checked_event_sum = 0
+    checked_empty = 0
+    total_slip = 0
+    total_no_slip = 0
+    total_event_sum = 0
+    total_empty = 0
+
+    for split, paths in paths_by_split.items():
+        split_total = 0
+        for path in paths:
+            with h5py.File(path, "r") as h5:
+                if h5.attrs.get("format", "") != "spiketac_sequence_1khz_v1":
+                    raise AssertionError(f"unsupported sequence format in {path}")
+                for key in ("events/t", "events/x", "events/y", "events/p", "windows/t_start", "windows/t_end", "windows/t_label", "windows/event_count", "label/slip"):
+                    if key not in h5:
+                        raise AssertionError(f"missing {key} in {path}")
+                labels = h5["label/slip"][:].astype(np.int64)
+                event_counts = h5["windows/event_count"][:].astype(np.int64)
+                if labels.shape[0] != event_counts.shape[0]:
+                    raise AssertionError(f"label/event_count length mismatch in {path}")
+                if not np.isin(labels, [0, 1]).all():
+                    raise AssertionError(f"invalid slip label in {path}")
+                n_total = int(labels.shape[0])
+                split_total += n_total
+                seq = str(h5.attrs.get("sequence_id", path.stem))
+                seq_to_splits[seq].add(split)
+                voxel_shapes[str((int(h5.attrs.get("bins", 0)), 2, int(h5.attrs.get("height", 0)), int(h5.attrs.get("width", 0))))] += n_total
+                window_ms_values[str(float(h5.attrs.get("window_ms", 0.0)))] += 1
+                stride_ms_values[str(float(h5.attrs.get("stride_ms", 0.0)))] += 1
+                total_slip += int(np.sum(labels == 1))
+                total_no_slip += int(np.sum(labels == 0))
+                total_event_sum += int(event_counts.sum())
+                total_empty += int(np.sum(event_counts == 0))
+
+                if max_samples is None:
+                    take = n_total
+                elif checked >= max_samples:
+                    take = 0
+                else:
+                    take = min(n_total, max_samples - checked)
+                if take > 0:
+                    label_take = labels[:take]
+                    count_take = event_counts[:take]
+                    checked_slip += int(np.sum(label_take == 1))
+                    checked_no_slip += int(np.sum(label_take == 0))
+                    checked_event_sum += int(count_take.sum())
+                    checked_empty += int(np.sum(count_take == 0))
+                    checked += int(take)
+        split_counts[split] = split_total
+
+    total = int(sum(split_counts.values()))
+    leaks = {seq: sorted(splits) for seq, splits in seq_to_splits.items() if len(splits) > 1}
+    return {
+        "task": "slip_binary",
+        "format": "sequence_hdf5_1khz_v1",
+        "num_samples_checked": int(checked),
+        "num_samples_total": total,
+        "split_counts": split_counts,
+        "num_slip_samples_checked": checked_slip,
+        "num_no_slip_samples_checked": checked_no_slip,
+        "class_ratio_slip_checked": checked_slip / max(1, checked),
+        "num_slip_samples_total": total_slip,
+        "num_no_slip_samples_total": total_no_slip,
+        "class_ratio_slip_total": total_slip / max(1, total),
+        "mean_event_count_checked": checked_event_sum / max(1, checked),
+        "empty_window_ratio_checked": checked_empty / max(1, checked),
+        "mean_event_count_total": total_event_sum / max(1, total),
+        "empty_window_ratio_total": total_empty / max(1, total),
+        "voxel_shapes": dict(voxel_shapes),
+        "window_ms_values": dict(window_ms_values),
+        "stride_ms_values": dict(stride_ms_values),
+        "num_sequences": len(seq_to_splits),
+        "sequence_leakage": leaks,
+        "has_sequence_leakage": bool(leaks),
+    }
+
+
 def verify_marker(root: Path, max_samples: int | None) -> dict:
+    if (root / "sequences").exists():
+        return verify_marker_sequences(root, max_samples)
     paths_by_split = sample_paths(root)
     all_paths = [p for paths in paths_by_split.values() for p in paths]
     if max_samples is not None:
@@ -217,6 +312,115 @@ def verify_marker(root: Path, max_samples: int | None) -> dict:
     }
     report.update(check_sequence_leakage(paths_by_split))
     return report
+
+
+def verify_marker_sequences(root: Path, max_samples: int | None) -> dict:
+    paths_by_split = sequence_paths(root)
+    split_counts: dict[str, int] = {}
+    seq_to_splits: dict[str, set[str]] = defaultdict(set)
+    marker_counts = Counter()
+    voxel_shapes = Counter()
+    window_ms_values = Counter()
+    stride_ms_values = Counter()
+    checked = 0
+    checked_event_sum = 0
+    checked_empty = 0
+    checked_valid_sum = 0.0
+    checked_epe_sum = 0.0
+    total_event_sum = 0
+    total_empty = 0
+    total_valid_sum = 0.0
+    total_epe_sum = 0.0
+
+    for split, paths in paths_by_split.items():
+        split_total = 0
+        for path in paths:
+            with h5py.File(path, "r") as h5:
+                if h5.attrs.get("format", "") != "spiketac_sequence_1khz_v1":
+                    raise AssertionError(f"unsupported sequence format in {path}")
+                required = [
+                    "events/t",
+                    "events/x",
+                    "events/y",
+                    "events/p",
+                    "windows/t_start",
+                    "windows/t_end",
+                    "windows/t_label",
+                    "windows/event_count",
+                    "label/marker_disp_abs",
+                    "label/marker_disp_inc",
+                    "label/valid_mask",
+                    "label/marker_ref",
+                    "label/marker_cur",
+                ]
+                for key in required:
+                    if key not in h5:
+                        raise AssertionError(f"missing {key} in {path}")
+                disp_inc = h5["label/marker_disp_inc"][:].astype(np.float32)
+                valid = h5["label/valid_mask"][:].astype(bool)
+                event_counts = h5["windows/event_count"][:].astype(np.int64)
+                if disp_inc.ndim != 3 or disp_inc.shape[2] != 2:
+                    raise AssertionError(f"invalid marker displacement shape {disp_inc.shape} in {path}")
+                if valid.shape != disp_inc.shape[:2]:
+                    raise AssertionError(f"valid_mask/disp shape mismatch in {path}")
+                if event_counts.shape[0] != disp_inc.shape[0]:
+                    raise AssertionError(f"event_count/disp length mismatch in {path}")
+                n_total = int(disp_inc.shape[0])
+                split_total += n_total
+                seq = str(h5.attrs.get("sequence_id", path.stem))
+                seq_to_splits[seq].add(split)
+                marker_counts[str(int(disp_inc.shape[1]))] += n_total
+                voxel_shapes[str((int(h5.attrs.get("bins", 0)), 2, int(h5.attrs.get("height", 0)), int(h5.attrs.get("width", 0))))] += n_total
+                window_ms_values[str(float(h5.attrs.get("window_ms", 0.0)))] += 1
+                stride_ms_values[str(float(h5.attrs.get("stride_ms", 0.0)))] += 1
+
+                valid_ratio = valid.mean(axis=1)
+                epe = np.linalg.norm(disp_inc, axis=-1)
+                epe = np.where(valid, epe, np.nan)
+                epe = np.nan_to_num(np.nanmean(epe, axis=1), nan=0.0)
+                total_event_sum += int(event_counts.sum())
+                total_empty += int(np.sum(event_counts == 0))
+                total_valid_sum += float(valid_ratio.sum())
+                total_epe_sum += float(epe.sum())
+
+                if max_samples is None:
+                    take = n_total
+                elif checked >= max_samples:
+                    take = 0
+                else:
+                    take = min(n_total, max_samples - checked)
+                if take > 0:
+                    checked_event_sum += int(event_counts[:take].sum())
+                    checked_empty += int(np.sum(event_counts[:take] == 0))
+                    checked_valid_sum += float(valid_ratio[:take].sum())
+                    checked_epe_sum += float(epe[:take].sum())
+                    checked += int(take)
+        split_counts[split] = split_total
+
+    total = int(sum(split_counts.values()))
+    leaks = {seq: sorted(splits) for seq, splits in seq_to_splits.items() if len(splits) > 1}
+    return {
+        "task": "marker_displacement",
+        "format": "sequence_hdf5_1khz_v1",
+        "num_samples_checked": int(checked),
+        "num_samples_total": total,
+        "split_counts": split_counts,
+        "mean_event_count_checked": checked_event_sum / max(1, checked),
+        "empty_window_ratio_checked": checked_empty / max(1, checked),
+        "mean_valid_marker_ratio_checked": checked_valid_sum / max(1, checked),
+        "zero_motion_baseline_epe_px_checked": checked_epe_sum / max(1, checked),
+        "mean_event_count_total": total_event_sum / max(1, total),
+        "empty_window_ratio_total": total_empty / max(1, total),
+        "mean_valid_marker_ratio_total": total_valid_sum / max(1, total),
+        "zero_motion_baseline_epe_px_total": total_epe_sum / max(1, total),
+        "marker_count_values": dict(marker_counts),
+        "voxel_shapes": dict(voxel_shapes),
+        "window_ms_values": dict(window_ms_values),
+        "stride_ms_values": dict(stride_ms_values),
+        "num_sequences": len(seq_to_splits),
+        "sequence_leakage": leaks,
+        "has_sequence_leakage": bool(leaks),
+    }
 
 
 def main() -> None:

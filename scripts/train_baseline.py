@@ -13,6 +13,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from spiketac_dataset.h5 import SampleRef, list_sample_refs
+from spiketac_dataset.events import select_events, voxelize_events
 
 
 def require_torch():
@@ -29,6 +30,42 @@ def list_samples(root: Path, split: str, max_samples: int | None = None) -> list
     if max_samples is not None:
         paths = paths[:max_samples]
     return paths
+
+
+def list_sequence_paths(root: Path, split: str) -> list[Path]:
+    return sorted((root / "sequences" / split).glob("*.h5"))
+
+
+def build_sequence_index(paths: list[Path], max_samples: int | None) -> list[tuple[Path, int]]:
+    index: list[tuple[Path, int]] = []
+    for path in paths:
+        with h5py.File(path, "r") as h5:
+            n = int(h5["windows/t_label"].shape[0])
+        remaining = None if max_samples is None else max_samples - len(index)
+        if remaining is not None and remaining <= 0:
+            break
+        take = n if remaining is None else min(n, remaining)
+        index.extend((path, i) for i in range(take))
+    return index
+
+
+def sequence_marker_counts(paths: list[Path]) -> list[int]:
+    counts: list[int] = []
+    for path in paths:
+        with h5py.File(path, "r") as h5:
+            counts.append(int(h5["label/marker_disp_inc"].shape[1]))
+    return counts
+
+
+def read_event_window_voxel(h5: h5py.File, idx: int) -> np.ndarray:
+    events = {key: h5[f"events/{key}"][:] for key in ("t", "x", "y", "p")}
+    t_start = float(h5["windows/t_start"][idx])
+    t_end = float(h5["windows/t_end"][idx])
+    bins = int(h5.attrs["bins"])
+    height = int(h5.attrs["height"])
+    width = int(h5.attrs["width"])
+    voxel = voxelize_events(select_events(events, t_start, t_end), t_start, t_end, bins, height, width)
+    return np.log1p(voxel.reshape(-1, height, width).astype(np.float32))
 
 
 def filter_marker_samples(paths: list[Path], marker_count: int | None = None) -> tuple[list[Path], int, int]:
@@ -114,9 +151,63 @@ class H5MarkerDataset:
         return torch.from_numpy(x), torch.from_numpy(y), torch.from_numpy(valid)
 
 
+class SequenceSlipDataset:
+    def __init__(self, paths: list[Path], max_samples: int | None = None):
+        self.index = build_sequence_index(paths, max_samples)
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def __getitem__(self, idx: int):
+        import torch
+
+        path, sample_idx = self.index[idx]
+        with h5py.File(path, "r") as h5:
+            x = read_event_window_voxel(h5, sample_idx)
+            y = int(h5["label/slip"][sample_idx])
+        return torch.from_numpy(x), torch.tensor(y, dtype=torch.long)
+
+
+class SequenceMarkerDataset:
+    def __init__(self, paths: list[Path], max_samples: int | None = None, marker_count: int | None = None):
+        self.index: list[tuple[Path, int]] = []
+        counts = sequence_marker_counts(paths)
+        self.marker_count = marker_count if marker_count is not None else (max(counts) if counts else 0)
+        for path, count in zip(paths, counts):
+            if count > self.marker_count:
+                continue
+            with h5py.File(path, "r") as h5:
+                n = int(h5["label/marker_disp_inc"].shape[0])
+            remaining = None if max_samples is None else max_samples - len(self.index)
+            if remaining is not None and remaining <= 0:
+                break
+            take = n if remaining is None else min(n, remaining)
+            self.index.extend((path, i) for i in range(take))
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def __getitem__(self, idx: int):
+        import torch
+
+        path, sample_idx = self.index[idx]
+        with h5py.File(path, "r") as h5:
+            x = read_event_window_voxel(h5, sample_idx)
+            y_src = h5["label/marker_disp_inc"][sample_idx].astype(np.float32)
+            valid_src = h5["label/valid_mask"][sample_idx].astype(bool)
+        y = np.zeros((self.marker_count, 2), dtype=np.float32)
+        valid = np.zeros((self.marker_count,), dtype=bool)
+        n = min(self.marker_count, y_src.shape[0])
+        y[:n] = y_src[:n]
+        valid[:n] = valid_src[:n]
+        return torch.from_numpy(x), torch.from_numpy(y), torch.from_numpy(valid)
+
+
 def infer_shape(ref: Path | SampleRef) -> tuple[int, int, int]:
     path = ref.path if isinstance(ref, SampleRef) else ref
     with h5py.File(path, "r") as h5:
+        if "input/event_voxel" not in h5 and h5.attrs.get("format", "") == "spiketac_sequence_1khz_v1":
+            return int(h5.attrs["bins"]) * 2, int(h5.attrs["height"]), int(h5.attrs["width"])
         v = h5["input/event_voxel"]
         if isinstance(ref, SampleRef) and ref.index is not None:
             channels = int(v.shape[1] * v.shape[2])
@@ -135,6 +226,57 @@ def count_shard_samples(shard_paths: list[Path]) -> int:
         with h5py.File(path, "r") as h5:
             total += int(h5["label/slip"].shape[0])
     return total
+
+
+def run_slip_sequences(args: argparse.Namespace) -> dict:
+    torch, nn, F, DataLoader, _ = require_torch()
+    train_paths = list_sequence_paths(args.input, "train")
+    val_paths = list_sequence_paths(args.input, "val")
+    test_paths = list_sequence_paths(args.input, "test")
+    eval_paths = test_paths if test_paths else val_paths
+    if not train_paths or not eval_paths:
+        raise SystemExit("need non-empty train and test/val sequence splits")
+    train_dataset = SequenceSlipDataset(train_paths, args.max_train_samples)
+    eval_dataset = SequenceSlipDataset(eval_paths, args.max_eval_samples)
+    if len(train_dataset) == 0 or len(eval_dataset) == 0:
+        raise SystemExit("need non-empty train and eval windows")
+    in_channels, _, _ = infer_shape(train_paths[0])
+    device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
+    model = make_cnn("slip", in_channels, 2).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=args.workers)
+    eval_loader = DataLoader(eval_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers)
+
+    for _ in range(args.epochs):
+        model.train()
+        for x, y in train_loader:
+            x, y = x.to(device), y.to(device)
+            loss = F.cross_entropy(model(x), y)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+
+    model.eval()
+    preds, labels = [], []
+    with torch.no_grad():
+        for x, y in eval_loader:
+            logits = model(x.to(device))
+            preds.extend(torch.argmax(logits, dim=1).cpu().numpy().tolist())
+            labels.extend(y.numpy().tolist())
+    labels_arr = np.asarray(labels)
+    preds_arr = np.asarray(preds)
+    majority_label = int(np.bincount(labels_arr, minlength=2).argmax()) if len(labels_arr) else 0
+    majority_pred = np.full_like(labels_arr, majority_label)
+    return {
+        "task": "slip_binary",
+        "train_samples": len(train_dataset),
+        "eval_samples": len(eval_dataset),
+        "device": str(device),
+        "epochs": args.epochs,
+        "sequence_input": True,
+        "cnn": slip_metrics(preds_arr, labels_arr),
+        "majority_baseline": slip_metrics(majority_pred, labels_arr),
+    }
 
 
 def run_slip_sharded(args: argparse.Namespace, train_shards: list[Path], eval_shards: list[Path]) -> dict:
@@ -244,6 +386,8 @@ def slip_metrics(pred: np.ndarray, label: np.ndarray) -> dict[str, float]:
 
 def run_slip(args: argparse.Namespace) -> dict:
     torch, nn, F, DataLoader, _ = require_torch()
+    if (args.input / "sequences").exists():
+        return run_slip_sequences(args)
     is_sharded = (args.input / "shards").exists()
     if is_sharded:
         train_shards = list_shard_paths(args.input, "train")
@@ -324,8 +468,66 @@ def marker_eval_metrics(preds: list[np.ndarray], labels: list[np.ndarray], masks
     }
 
 
+def run_marker_sequences(args: argparse.Namespace) -> dict:
+    torch, nn, F, DataLoader, _ = require_torch()
+    train_paths = list_sequence_paths(args.input, "train")
+    val_paths = list_sequence_paths(args.input, "val")
+    test_paths = list_sequence_paths(args.input, "test")
+    eval_paths = test_paths if test_paths else val_paths
+    if not train_paths or not eval_paths:
+        raise SystemExit("need non-empty train and test/val sequence splits")
+    counts = sequence_marker_counts(train_paths + eval_paths)
+    marker_count = max(counts) if counts else 0
+    train_dataset = SequenceMarkerDataset(train_paths, args.max_train_samples, marker_count)
+    eval_dataset = SequenceMarkerDataset(eval_paths, args.max_eval_samples, marker_count)
+    if len(train_dataset) == 0 or len(eval_dataset) == 0:
+        raise SystemExit("need non-empty train and eval windows")
+    in_channels, _, _ = infer_shape(train_paths[0])
+    device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
+    model = make_cnn("marker", in_channels, train_dataset.marker_count * 2).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=args.workers)
+    eval_loader = DataLoader(eval_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers)
+
+    for _ in range(args.epochs):
+        model.train()
+        for x, y, valid in train_loader:
+            x, y, valid = x.to(device), y.to(device), valid.to(device)
+            pred = model(x).view(y.shape)
+            loss = marker_loss(pred, y, valid)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+
+    model.eval()
+    preds, labels, masks = [], [], []
+    zero_preds = []
+    with torch.no_grad():
+        for x, y, valid in eval_loader:
+            pred = model(x.to(device)).cpu().view(y.shape).numpy()
+            y_np = y.numpy()
+            v_np = valid.numpy().astype(bool)
+            preds.extend(list(pred))
+            labels.extend(list(y_np))
+            masks.extend(list(v_np))
+            zero_preds.extend(list(np.zeros_like(y_np)))
+    return {
+        "task": "marker_displacement",
+        "train_samples": len(train_dataset),
+        "eval_samples": len(eval_dataset),
+        "device": str(device),
+        "epochs": args.epochs,
+        "sequence_input": True,
+        "cnn": marker_eval_metrics(preds, labels, masks),
+        "zero_motion_baseline": marker_eval_metrics(zero_preds, labels, masks),
+        "num_markers": train_dataset.marker_count,
+    }
+
+
 def run_marker(args: argparse.Namespace) -> dict:
     torch, nn, F, DataLoader, _ = require_torch()
+    if (args.input / "sequences").exists():
+        return run_marker_sequences(args)
     train_all = list_samples(args.input, "train", args.max_train_samples)
     train_paths, n_markers, train_dropped = filter_marker_samples(train_all)
     val_paths, _, val_dropped = filter_marker_samples(list_samples(args.input, "val", args.max_eval_samples), n_markers)
