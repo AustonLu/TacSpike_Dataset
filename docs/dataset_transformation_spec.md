@@ -1,4 +1,4 @@
-# 两个分支的数据集改造规范
+﻿# 两个分支的数据集改造规范
 
 版本：v0.1  
 目的：把 TacBench T2 / Sparsh force-slip 和 Touch-and-Go GelSight’17 marker 视频改造成适用于 event-based / SNN 训练的数据集。
@@ -646,7 +646,7 @@ touchgo_seq00345_004000_004050.h5
 ## 5.1 extract_frames_tacbench.py
 
 ```bash
-python scripts/extract_frames_tacbench.py \
+python scripts/dataset/extract_frames_tacbench.py \
   --input data_raw/tacbench_t2 \
   --output data_intermediate/tacbench_t2_frames \
   --resize 128 128
@@ -657,7 +657,7 @@ python scripts/extract_frames_tacbench.py \
 ## 5.2 extract_frames_touchgo.py
 
 ```bash
-python scripts/extract_frames_touchgo.py \
+python scripts/dataset/extract_frames_touchgo.py \
   --input data_raw/touch_and_go \
   --output data_intermediate/touchgo_frames \
   --keep-original \
@@ -666,20 +666,22 @@ python scripts/extract_frames_touchgo.py \
 
 ---
 
-## 5.3 run_v2e_batch.py
+## 5.3 run_v2e_1khz_batch.py
 
 ```bash
-python scripts/run_v2e_batch.py \
+python scripts/dataset/run_v2e_1khz_batch.py \
   --input_frames data_intermediate/tacbench_t2_frames \
   --output_events data_intermediate/tacbench_t2_events \
-  --config configs/v2e_default.yaml
+  --v2e external/v2e \
+  --slomo-model external/v2e/input/SuperSloMo39.ckpt
 ```
 
 ```bash
-python scripts/run_v2e_batch.py \
+python scripts/dataset/run_v2e_1khz_batch.py \
   --input_frames data_intermediate/touchgo_frames \
   --output_events data_intermediate/touchgo_events \
-  --config configs/v2e_default.yaml
+  --v2e external/v2e \
+  --slomo-model external/v2e/input/SuperSloMo39.ckpt
 ```
 
 ---
@@ -687,7 +689,7 @@ python scripts/run_v2e_batch.py \
 ## 5.4 run_marker_tracking.py
 
 ```bash
-python scripts/run_marker_tracking.py \
+python scripts/dataset/run_marker_tracking.py \
   --input_frames data_intermediate/touchgo_frames \
   --output data_intermediate/touchgo_marker_tracking \
   --config configs/marker_tracking.yaml
@@ -695,32 +697,34 @@ python scripts/run_marker_tracking.py \
 
 ---
 
-## 5.5 build_slip_dataset.py
+## 5.5 build_1khz_sequence_dataset.py：滑移二分类
 
 ```bash
-python scripts/build_slip_dataset.py \
+python scripts/dataset/build_1khz_sequence_dataset.py \
+  --task slip_binary \
   --frames data_intermediate/tacbench_t2_frames \
   --events data_intermediate/tacbench_t2_events \
-  --output data_processed/slip_binary \
-  --window_ms 50 \
-  --stride_ms 10 \
-  --bins 10
+  --output data_processed_v2e_1khz/slip_binary_w20ms \
+  --window_ms 20 \
+  --stride_ms 1 \
+  --bins 20
 ```
 
 ---
 
-## 5.6 build_marker_dataset.py
+## 5.6 build_1khz_sequence_dataset.py：marker displacement
 
 ```bash
-python scripts/build_marker_dataset.py \
+python scripts/dataset/build_1khz_sequence_dataset.py \
+  --task marker_displacement \
   --frames data_intermediate/touchgo_frames \
   --events data_intermediate/touchgo_events \
   --tracking data_intermediate/touchgo_marker_tracking \
-  --output data_processed/marker_displacement \
-  --window_ms 50 \
-  --stride_ms 10 \
-  --bins 10 \
-  --target incremental
+  --output data_processed_v2e_1khz/marker_displacement_w20ms \
+  --window_ms 20 \
+  --stride_ms 1 \
+  --k_ms 20 \
+  --bins 20
 ```
 
 ---
@@ -728,13 +732,13 @@ python scripts/build_marker_dataset.py \
 ## 5.7 verify_dataset.py
 
 ```bash
-python scripts/verify_dataset.py \
+python scripts/evaluation/verify_dataset.py \
   --input data_processed/slip_binary \
   --task slip_binary
 ```
 
 ```bash
-python scripts/verify_dataset.py \
+python scripts/evaluation/verify_dataset.py \
   --input data_processed/marker_displacement \
   --task marker_displacement
 ```

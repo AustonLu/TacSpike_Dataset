@@ -1,5 +1,6 @@
 .venv/
 .conda/
+.local_hf_upload/
 logs/
 data_test/
 data_test_1khz/

@@ -1,4 +1,4 @@
-# v2e + SuperSloMo 1kHz 数据集说明
+﻿# v2e + SuperSloMo 1kHz 数据集说明
 
 ## 版本定位
 
@@ -27,14 +27,14 @@ data_processed_v2e_1khz/
 - TacBench/Sparsh 滑移分支读取已有帧目录 `data_intermediate/tacbench_t2_frames/{sequence_id}`。
 - Touch-and-Go marker 分支读取原始 `gelsight.mp4`，并使用 `touchgo_marker_tracking/{sequence_id}/timestamps.npy` 对齐时间轴。
 
-`scripts/run_v2e_1khz_batch.py` 调用上游 v2e：
+`scripts/dataset/run_v2e_1khz_batch.py` 调用上游 v2e：
 
 - 启用 SuperSloMo 插帧，而不是项目内线性帧差 fallback。
 - 输出 v2e 原始 `events_v2e_raw.h5`。
 - 转换为统一格式 `events/t, events/x, events/y, events/p`。
 - 记录 `event_source = v2e_superslomo_1khz`。
 
-随后 `scripts/quantize_v2e_events_1khz.py` 将 `events/t` round 到 1ms grid，并按 `(t, p, y, x)` 排序。注意这里的 1ms 是时间戳网格，不表示每 1ms 只能有一个 spike；多个 spike 可以有相同时间戳，正的最小时间间隔为 1ms。
+随后 `scripts/dataset/quantize_v2e_events_1khz.py` 将 `events/t` round 到 1ms grid，并按 `(t, p, y, x)` 排序。注意这里的 1ms 是时间戳网格，不表示每 1ms 只能有一个 spike；多个 spike 可以有相同时间戳，正的最小时间间隔为 1ms。
 
 ### 窗口与标签
 
@@ -164,11 +164,11 @@ Touch-and-Go marker events: 140 个 events.h5，总事件数 901,905,047
 校验数据集：
 
 ```bash
-python scripts/verify_dataset.py \
+python scripts/evaluation/verify_dataset.py \
   --input /lamport/makkapakka/jiajunlu/TacSpike_Dataset/data_processed_v2e_1khz/slip_binary_w20ms \
   --task slip_binary
 
-python scripts/verify_dataset.py \
+python scripts/evaluation/verify_dataset.py \
   --input /lamport/makkapakka/jiajunlu/TacSpike_Dataset/data_processed_v2e_1khz/marker_displacement_w20ms \
   --task marker_displacement
 ```
@@ -176,14 +176,14 @@ python scripts/verify_dataset.py \
 运行示例 CNN baseline：
 
 ```bash
-python scripts/train_baseline.py \
+python scripts/evaluation/train_baseline.py \
   --input /lamport/makkapakka/jiajunlu/TacSpike_Dataset/data_processed_v2e_1khz/slip_binary_w20ms \
   --task slip_binary \
   --epochs 1 \
   --max-train-samples 20000 \
   --max-eval-samples 5000
 
-python scripts/train_baseline.py \
+python scripts/evaluation/train_baseline.py \
   --input /lamport/makkapakka/jiajunlu/TacSpike_Dataset/data_processed_v2e_1khz/marker_displacement_w20ms \
   --task marker_displacement \
   --epochs 1 \
@@ -194,7 +194,7 @@ python scripts/train_baseline.py \
 如果需要重新构建最终 sequence HDF5，但复用已经生成好的 v2e 事件：
 
 ```bash
-python scripts/build_1khz_sequence_dataset.py \
+python scripts/dataset/build_1khz_sequence_dataset.py \
   --task slip_binary \
   --frames /lamport/shared/jiajunlu/TacSpike/dataset/data_intermediate/tacbench_t2_frames \
   --events /lamport/makkapakka/jiajunlu/TacSpike_Dataset/data_intermediate_v2e_1khz/tacbench_t2_events \
@@ -203,7 +203,7 @@ python scripts/build_1khz_sequence_dataset.py \
   --stride_ms 1 \
   --bins 20
 
-python scripts/build_1khz_sequence_dataset.py \
+python scripts/dataset/build_1khz_sequence_dataset.py \
   --task marker_displacement \
   --tracking /lamport/shared/jiajunlu/TacSpike/dataset/data_intermediate/touchgo_marker_tracking \
   --events /lamport/makkapakka/jiajunlu/TacSpike_Dataset/data_intermediate_v2e_1khz/touchgo_events \

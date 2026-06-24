@@ -1,4 +1,4 @@
-# v2e + SuperSloMo 1kHz 全量生成状态
+﻿# v2e + SuperSloMo 1kHz 全量生成状态
 
 ## 当前结论
 
@@ -92,7 +92,7 @@ mean_valid_marker_ratio: 0.942123
 zero_motion_baseline_epe_px: 0.061964
 ```
 
-两份数据集均通过 `scripts/verify_dataset.py` 全量校验：
+两份数据集均通过 `scripts/evaluation/verify_dataset.py` 全量校验：
 
 ```text
 has_sequence_leakage: false
@@ -103,7 +103,7 @@ stride_ms_values: 1.0
 
 ## 示例 baseline
 
-`scripts/fics_baseline_v2e_1khz.sbatch` 已经在 `makkapakka03` 上完成两个分支的端到端 baseline。
+`scripts/cluster/fics/fics_baseline_v2e_1khz.sbatch` 已经在 `makkapakka03` 上完成两个分支的端到端 baseline。
 
 滑移二分类，1 epoch，训练抽样 20,000 个窗口，评估抽样 5,000 个窗口：
 
