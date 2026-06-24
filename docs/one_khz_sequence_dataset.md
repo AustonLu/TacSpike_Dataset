@@ -1,31 +1,25 @@
-# 1kHz Sequence Dataset
+# 1kHz Sequence HDF5 数据集说明
 
-This version keeps the existing processed datasets unchanged and writes a new
-version under `data_processed_1khz/`.
+> 说明：本文档描述的是早期 1kHz sequence HDF5 组织方式，其中包含线性 fallback 版本的历史说明。当前已完成的正式 1kHz 数据集使用真实 `v2e + SuperSloMo`，请优先查看 `docs/v2e_superslomo_1khz_dataset.md`。
 
-## Conversion Principle
+这一版数据集在远程目录中新增 `data_processed_1khz/`，不会覆盖已有的 `data_processed/` 旧版数据。
 
-The 1kHz version uses a 1 ms time grid:
+## 转换原则
 
-- `stride_ms = 1`: every adjacent training window endpoint is 1 ms apart.
-- `window_ms = 20` by default, and the builder enforces the requested 10-20 ms range.
-- `timestamp_resolution_ms = 1`: event timestamps are quantized to 1 ms.
-- Slip labels are interpolated with zero-order hold, because the label is a discrete class.
-- Marker positions and displacements are linearly interpolated to each 1 ms label time.
-- Marker validity is zero-order held, and incremental displacement uses `k_ms` before the label time.
+1kHz 版本统一使用 1ms 时间栅格：
 
-When upstream v2e is available, run `scripts/run_v2e_1khz_batch.py` with
-`--timestamp_resolution 0.001` through its `--timestamp-resolution-ms 1.0`
-argument. If the full v2e/SuperSloMo stack is unavailable on the server, the
-builder can regenerate events with a deterministic linear threshold-crossing
-interpolator that preserves the same 1 ms event timestamp grid.
+- `stride_ms = 1`：相邻训练窗口的标签时刻相差 1ms。
+- `window_ms = 20`：每个样本输入过去 20ms 的事件；构建脚本会限制 window 在 10-20ms 范围内。
+- `bins = 20`：20ms window 被动态 voxel 化为 20 个 1ms bin。
+- 滑移标签是离散类别，按 zero-order hold 插值到 1kHz。
+- marker 坐标和位移是连续量，线性插值到每个 1ms 标签时刻。
+- marker 有效性使用 zero-order hold；incremental displacement 使用当前标签时刻前 `k_ms` 的状态作为参考。
 
-The dataset is sequence-level HDF5 rather than per-window dense HDF5. This avoids
-storing millions of almost identical overlapping 20 ms windows. Each window is
-represented by its 1 ms endpoint and label; loaders voxelize the corresponding
-event interval on demand.
+理想路径是使用上游 v2e，并通过 `timestamp_resolution = 0.001` 得到 1ms 分辨率事件。远程脚本 `scripts/run_v2e_1khz_batch.py` 已经按这个接口准备，参数名为 `--timestamp-resolution-ms 1.0`。由于 `miller` 上 `dv_processing` 安装失败，本次全量生成采用项目内确定性的 1ms 线性阈值穿越插值器，仍然保持同样的 1ms 事件时间栅格。
 
-## Output Layout
+最终数据集采用 sequence-level HDF5，而不是把每个 window 都展开成一个独立 dense HDF5 文件。原因是 1ms stride 会产生数千万个高度重叠的 20ms 窗口，如果直接保存每个窗口的 voxel，会造成巨大的重复存储。当前格式保存完整 sequence 的事件流、窗口索引和 1kHz 标签，训练时由 loader 按需读取对应时间段并动态 voxel 化。
+
+## 输出结构
 
 ```text
 data_processed_1khz/
@@ -52,25 +46,29 @@ data_processed_1khz/
       test/{sequence_id}.h5
 ```
 
-Each sequence HDF5 has:
+每个 sequence HDF5 包含：
 
 ```text
 events/t, events/x, events/y, events/p
 windows/t_start, windows/t_end, windows/t_label
 windows/frame_index, windows/event_count, windows/sample_id
-label/slip                                      # slip dataset
+label/slip                                      # 滑移二分类数据集
 label/marker_ref
 label/marker_cur
 label/marker_disp_abs
 label/marker_disp_inc
-label/valid_mask                               # marker dataset
+label/valid_mask                               # marker 位移场数据集
 ```
 
-The file attribute `format` is `spiketac_sequence_1khz_v1`.
+文件属性 `format` 为：
 
-## Build Commands
+```text
+spiketac_sequence_1khz_v1
+```
 
-Slip binary:
+## 生成命令
+
+滑移二分类：
 
 ```bash
 python scripts/build_1khz_sequence_dataset.py \
@@ -83,7 +81,20 @@ python scripts/build_1khz_sequence_dataset.py \
   --bins 20
 ```
 
-Marker displacement:
+如果需要用项目内线性事件插值器重新生成事件，可使用：
+
+```bash
+python scripts/build_1khz_sequence_dataset.py \
+  --task slip_binary \
+  --frames data_intermediate/tacbench_t2_frames \
+  --output data_processed_1khz/slip_binary_w20ms \
+  --window_ms 20 \
+  --stride_ms 1 \
+  --bins 20 \
+  --regenerate-events
+```
+
+marker 位移场：
 
 ```bash
 python scripts/build_1khz_sequence_dataset.py \
@@ -98,11 +109,11 @@ python scripts/build_1khz_sequence_dataset.py \
   --regenerate-events
 ```
 
-For Touch-and-Go, `--raw-video-root` avoids writing hundreds of thousands of
-intermediate PNG frames. If v2e events are already present, pass `--events`
-instead and omit `--regenerate-events`.
+Touch-and-Go 分支建议使用 `--raw-video-root` 直接读取原始 `gelsight.mp4`，避免生成大量 PNG 中间文件。如果已经提前生成了 v2e 事件，则可以传入 `--events` 并去掉 `--regenerate-events`。
 
-## Verification And Baselines
+## 校验和示例 baseline
+
+校验命令：
 
 ```bash
 python scripts/verify_dataset.py \
@@ -114,7 +125,7 @@ python scripts/verify_dataset.py \
   --task marker_displacement
 ```
 
-Example CNN baselines dynamically voxelize each 20 ms event window:
+示例 CNN baseline 会动态读取每个 20ms event window，并转换成 `[bins, 2, H, W]` voxel 后输入一个小型 CNN：
 
 ```bash
 python scripts/train_baseline.py \
@@ -131,3 +142,5 @@ python scripts/train_baseline.py \
   --max-train-samples 20000 \
   --max-eval-samples 5000
 ```
+
+baseline 的作用是验证数据读取、窗口索引、标签对齐、动态 voxel 化、mask 处理和训练循环可以端到端运行。它不是最终 SNN 模型，也不代表可投稿的最终精度。

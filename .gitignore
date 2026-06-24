@@ -11,6 +11,8 @@ data_processed_1khz/
 data_intermediate_1khz/
 data_full/
 data_full_probe/
+data_probe_v2e/
+external/
 __pycache__/
 *.py[cod]
 *.html

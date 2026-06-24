@@ -249,6 +249,7 @@ def build_slip(args: argparse.Namespace) -> None:
     window_rows: list[dict[str, Any]] = []
     label_chunks: list[np.ndarray] = []
     count_chunks: list[np.ndarray] = []
+    event_sources: list[str] = []
 
     for seq_id in tqdm(seq_ids, desc="build 1khz slip", unit="seq"):
         frame_dir = args.frames / seq_id
@@ -265,6 +266,7 @@ def build_slip(args: argparse.Namespace) -> None:
         if raw_video is not None and not raw_video.exists():
             raw_video = None
         events, attrs, event_source = ensure_events(frame_dir, event_dir, args, seq_id, timestamps_override=timestamps, video_path=raw_video)
+        event_sources.append(event_source)
         height = int(attrs.get("height", args.resolution[0]))
         width = int(attrs.get("width", args.resolution[1]))
         t_grid = make_grid(timestamps, args.window_ms, args.stride_ms)
@@ -361,7 +363,7 @@ def build_slip(args: argparse.Namespace) -> None:
             "stride_ms": float(args.stride_ms),
             "timestamp_resolution_ms": float(args.timestamp_resolution_ms),
             "bins": int(args.bins),
-            "event_source": "linear_interpolated_frame_diff_1khz" if args.regenerate_events else "existing_events_h5",
+            "event_source": event_sources[0] if len(set(event_sources)) == 1 else sorted(set(event_sources)),
             "split_sequence_map": split_map,
         },
     )
@@ -395,6 +397,7 @@ def build_marker(args: argparse.Namespace) -> None:
     count_chunks: list[np.ndarray] = []
     valid_chunks: list[np.ndarray] = []
     epe_chunks: list[np.ndarray] = []
+    event_sources: list[str] = []
 
     for seq_id in tqdm(seq_ids, desc="build 1khz marker", unit="seq"):
         frame_dir = args.frames / seq_id if args.frames is not None and (args.frames / seq_id).exists() else None
@@ -417,6 +420,7 @@ def build_marker(args: argparse.Namespace) -> None:
         if raw_video is not None and not raw_video.exists():
             raw_video = None
         events, attrs, event_source = ensure_events(frame_dir, event_dir, args, seq_id, timestamps_override=timestamps, video_path=raw_video)
+        event_sources.append(event_source)
         height = int(attrs.get("height", args.resolution[0]))
         width = int(attrs.get("width", args.resolution[1]))
         k_ms = float(args.k_ms if args.k_ms is not None else args.window_ms)
@@ -549,7 +553,7 @@ def build_marker(args: argparse.Namespace) -> None:
             "k_ms": float(args.k_ms if args.k_ms is not None else args.window_ms),
             "timestamp_resolution_ms": float(args.timestamp_resolution_ms),
             "bins": int(args.bins),
-            "event_source": "linear_interpolated_frame_diff_1khz" if args.regenerate_events else "existing_events_h5",
+            "event_source": event_sources[0] if len(set(event_sources)) == 1 else sorted(set(event_sources)),
             "split_sequence_map": split_map,
         },
     )
